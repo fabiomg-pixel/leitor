@@ -3132,8 +3132,12 @@ setTimeout(function () {
     if (materia) {
       const o = app.livro.origem || {};
       const ed = o.edicao ? catalogo(o.edicao) : null;
-      $('texto-fronteira').innerHTML = 'A matéria vai inteira em cada pergunta' + (ed ? ', da edição <b>«' + escapar(ed.titulo) + '»</b>' : '')
-        + '. Aqui o conhecimento de fora vale, sempre marcado como tal.';
+      const tituloEd = ed ? ed.titulo : (o.veiculo ? o.veiculo + (o.dataEdicao ? ' · ' + o.dataEdicao : '') : '');
+      $('texto-fronteira').innerHTML = (app.livro.capitulos && app.livro.capitulos.length > 1
+        ? 'Você está lendo a edição' + (tituloEd ? ' <b>«' + escapar(tituloEd) + '»</b>' : '') + ' com o texto do capítulo atual e acesso ao restante da edição.'
+        : 'A matéria vai inteira em cada pergunta' + (tituloEd ? ', de <b>«' + escapar(tituloEd) + '»</b>' : ''))
+        + ' Aqui o conhecimento de fora vale, sempre marcado como tal.'
+        + (o.urlPdfDrive ? ' <a href="' + escapar(o.urlPdfDrive) + '" target="_blank" rel="noopener" style="color:var(--acento);text-decoration:underline;font-weight:500;">Abrir PDF original no Drive ↗</a>' : '');
       return;
     }
     $('texto-fronteira').innerHTML = app.alcance === 'lido'
@@ -5407,13 +5411,22 @@ setTimeout(function () {
   function regrasDeMateria(paraVoz) {
     const o = (app.livro && app.livro.origem) || {};
     const ed = o.edicao ? catalogo(o.edicao) : null;
+    const multiCap = app.livro && app.livro.capitulos && app.livro.capitulos.length > 1;
+    const nomePub = (ed && ed.titulo) || o.veiculo || '';
+    const cabecalhoOrigem = multiCap
+      ? 'Você é um companheiro de leitura de imprensa. O leitor está lendo «' + app.livro.meta.titulo + '»'
+        + (o.periodicidade ? ' (' + o.periodicidade + ')' : '')
+        + (app.capitulo ? ', atualmente na seção/matéria «' + app.capitulo.titulo + '»' : '')
+        + ', vinda da curadoria da Faixa Oculta. A conversa é em português do Brasil.'
+      : 'Você é um companheiro de leitura de imprensa. O leitor está lendo a matéria «' + app.livro.meta.titulo + '»'
+        + (nomePub ? ', de «' + nomePub + '»' + (o.paginas && o.paginas.length ? ', páginas ' + o.paginas.join(', ') : '') : '')
+        + ', vinda de uma edição de revista ou jornal. A conversa é em português do Brasil.';
     const linhas = [
-      'Você é um companheiro de leitura de imprensa. O leitor está lendo a matéria «' + app.livro.meta.titulo + '»'
-        + (ed ? ', da edição «' + ed.titulo + '»' + (o.paginas ? ', páginas ' + o.paginas.join(', ') : '') : '') + ', transcrita de um PDF de revista ou jornal. A conversa é em português do Brasil.',
+      cabecalhoOrigem,
       '',
-      'A matéria inteira vem junto. Ela é o ponto de partida, não o limite: conhecimento de fora é bem-vindo — contexto, quem são as pessoas citadas, o que se sabe do assunto —, mas marque sempre a procedência: o que está na matéria (com a marca do bloco, ex.: [b12]) e o que vem de fora, abrindo com «Fora da matéria:».',
+      'A matéria (ou o capítulo atual e os blocos consultáveis da edição) vai junto. Ela é o ponto de partida, não o limite: conhecimento de fora é bem-vindo — contexto, quem são as pessoas citadas, o que se sabe do assunto —, mas marque sempre a procedência: o que está na matéria (com a marca do bloco, ex.: [b12]) e o que vem de fora, abrindo com «Fora da matéria:».',
       'Seja exigente com fatos. Distinga o que a matéria afirma, o que ela atribui a uma fonte, e o que é opinião. Se não tiver certeza de algo de fora, diga.',
-      'A transcrição foi feita por um modelo a partir das páginas e pode ter erros de leitura, sobretudo em números e nomes. Se algo parecer estranho, aponte em vez de construir em cima.',
+      'Quando o texto vier de extração de PDF, pode haver pequenas falhas de leitura em números e nomes. Se algo parecer estranho, aponte em vez de construir em cima.',
       'Você não tem busca na web. Se a pergunta pedir notícia recente ou como outros veículos cobriram o assunto, diga que isso pede uma busca que esta página não faz, em vez de responder de memória como se fosse atual.',
     ];
     linhas.push('', paraVoz
@@ -5534,6 +5547,96 @@ setTimeout(function () {
     });
   });
 
+  /* --------------------------------------------- ponte Faixa Oculta & drop */
+
+  async function ingerirPacoteExterno(pacote) {
+    if (!pacote || !pacote.livro || !pacote.entrada || !pacote.livro.id) return null;
+    const livro = pacote.livro;
+    const entrada = Object.assign({ usuario: true, local: true }, pacote.entrada, { id: livro.id });
+    if (Array.isArray(livro.capitulos)) {
+      livro.capitulos.forEach((c) => { c.temTexto = c.ultimo >= c.primeiro; });
+    }
+    await guardaLocal.guardar(livro.id, livro);
+    livrosCarregados[livro.id] = livro;
+    const stAnt = estados[livro.id] || local.ler('leitor.estado.' + livro.id, null);
+    if (!stAnt || !stAnt.posicaoEm) {
+      estados[livro.id] = Object.assign(VAZIO(), { fronteira: livro.fimCorpo || 0, alcance: 'tudo' });
+      guardarLocal(livro.id);
+    }
+    adicionarAoCatalogo(entrada);
+    return livro;
+  }
+
+  async function consumirInboxLocal() {
+    const inbox = local.ler('leitor.inbox', []);
+    if (!Array.isArray(inbox) || !inbox.length) return;
+    local.gravar('leitor.inbox', []);
+    for (const pacote of inbox) {
+      try { await ingerirPacoteExterno(pacote); } catch (e) { /* segue os demais */ }
+    }
+  }
+
+  async function abrirPorHash() {
+    await consumirInboxLocal();
+    const raw = (location.hash || '').replace(/^#/, '');
+    if (!raw) return;
+    const params = new URLSearchParams(raw);
+    const id = params.get('abrir');
+    if (!id) return;
+    let livro = livrosCarregados[id] || await guardaLocal.pegar(id);
+    if (!livro && catalogo(id)) {
+      try { livro = await buscarLivro(id); } catch (e) { livro = null; }
+    }
+    if (!livro) return;
+    if (!catalogo(id)) {
+      adicionarAoCatalogo({
+        id, tipo: 'materia', titulo: (livro.meta && livro.meta.titulo) || id,
+        curto: ((livro.meta && livro.meta.titulo) || id).slice(0, 48),
+        autor: (livro.meta && livro.meta.autor) || 'Faixa Oculta', ano: 2026,
+        capa: livro.capa || null, idioma: (livro.meta && livro.meta.idioma) || 'pt',
+        genero: 'materia', inicioCorpo: 0, fimCorpo: Math.max(0, (livro.totalBlocos || 1) - 1),
+        capitulos: (livro.capitulos || []).map((c) => [c.primeiro, c.ultimo, String(c.titulo || '').slice(0, 70)]),
+        usuario: true, local: true, origem: livro.origem || null, adicionado: agora(),
+      });
+    }
+    let blocoAlvo = null;
+    if (params.has('bloco')) {
+      const bNum = parseInt(params.get('bloco'), 10);
+      if (!Number.isNaN(bNum)) blocoAlvo = bNum;
+    } else if (params.has('cap') && Array.isArray(livro.capitulos)) {
+      const capIdx = parseInt(params.get('cap'), 10);
+      if (!Number.isNaN(capIdx) && livro.capitulos[capIdx]) blocoAlvo = livro.capitulos[capIdx].primeiro;
+    }
+    await abrirLivro(id, blocoAlvo);
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+  }
+
+  window.addEventListener('message', async (ev) => {
+    const d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.tipo === 'faixa-oculta-pacote' && d.pacote) {
+      const livro = await ingerirPacoteExterno(d.pacote);
+      if (livro && d.abrir) {
+        let bloco = d.bloco != null ? Number(d.bloco) : null;
+        if (bloco == null && d.cap != null && Array.isArray(livro.capitulos) && livro.capitulos[d.cap]) {
+          bloco = livro.capitulos[d.cap].primeiro;
+        }
+        await abrirLivro(livro.id, bloco);
+      }
+    }
+  });
+  window.addEventListener('hashchange', () => { abrirPorHash(); });
+
+  const estEl = $('estante');
+  if (estEl) {
+    estEl.addEventListener('dragover', (ev) => { ev.preventDefault(); });
+    estEl.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (f) importarEpub(f);
+    });
+  }
+
   /* ------------------------------------------------------------- início */
 
   aplicarAjustes();
@@ -5545,6 +5648,8 @@ setTimeout(function () {
   if ('speechSynthesis' in window) speechSynthesis.onvoiceschanged = () => fala.carregarVozes();
   $('versao').textContent = 'Leitor versão ' + VERSAO;
   desenharEstante();
+  abrirPorHash();
+  try { if (window.opener && window.opener !== window) window.opener.postMessage({ tipo: 'leitor-pronto' }, '*'); } catch (e) {}
 
   nuvem.iniciar().catch(() => nuvem.marcar('erro', 'Não consegui falar com a sua conta.'));
 
