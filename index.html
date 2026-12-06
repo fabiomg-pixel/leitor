@@ -5033,6 +5033,10 @@ setTimeout(function () {
   async function bytesDaEdicao(id) {
     let bytes = await guardaLocal.pegar(id);
     const l = catalogo(id);
+    if (!bytes && l && l.origem_privada && l.origem_privada.repo && l.origem_privada.path) {
+      bytes = await baixarPdfPrivadoGithub(l.origem_privada, l.titulo || id);
+      if (bytes) await guardaLocal.guardar(id, bytes);
+    }
     if (!bytes && l && l.pdf) {
       aviso('Baixando a edição da sua conta…');
       const r = await fetch('/_blob/' + l.pdf);
@@ -5044,12 +5048,91 @@ setTimeout(function () {
     return bytes;
   }
 
+  function tokenGithubPrivado() {
+    try {
+      return localStorage.getItem('fo-sync-token') || localStorage.getItem('leitor.gh-token') || '';
+    } catch (e) { return ''; }
+  }
+
+  function salvarTokenGithubPrivado(tok) {
+    try {
+      localStorage.setItem('leitor.gh-token', tok);
+      if (!localStorage.getItem('fo-sync-token')) localStorage.setItem('fo-sync-token', tok);
+    } catch (e) {}
+  }
+
+  function pedirTokenGithubPdf(origem, erroMsg) {
+    return new Promise((resolve) => {
+      let dlg = $('modal-gh-pdf');
+      if (dlg) dlg.remove();
+      dlg = document.createElement('div');
+      dlg.id = 'modal-gh-pdf';
+      dlg.style.cssText = 'position:fixed;inset:0;z-index:9998;background:rgba(15,17,21,.62);display:flex;align-items:center;justify-content:center;padding:16px;';
+      dlg.innerHTML = '<div style="background:var(--relevo,#fbfaf6);color:var(--tinta,#1a1b1f);max-width:460px;width:100%;padding:20px 22px;border-radius:14px;border:1px solid var(--linha,#dedcd3);box-shadow:0 18px 50px rgba(0,0,0,.35);">'
+        + '<h3 style="margin:0 0 8px;font-family:var(--serifada);font-size:1.2rem;">Conectar acesso privado aos PDFs</h3>'
+        + '<p style="margin:0 0 10px;font-size:.88rem;line-height:1.5;color:var(--meia-tinta);">Para baixar o PDF original de <code>' + escapar(origem.repo) + '</code> direto para este aparelho, cole o token do GitHub (o mesmo da sincronização da Faixa Oculta, com permissão Contents):</p>'
+        + (erroMsg ? '<p style="margin:0 0 10px;font-size:.82rem;color:#9b2c2c;font-weight:500;">' + escapar(erroMsg) + '</p>' : '')
+        + '<input id="gh-pdf-tok-inp" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--linha);background:var(--papel);font-family:var(--mono);font-size:.84rem;margin-bottom:12px;">'
+        + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:flex-end;">'
+        + (origem.driveUrl ? '<a href="' + escapar(origem.driveUrl) + '" target="_blank" rel="noopener" class="ficha" style="text-decoration:none;margin-right:auto;">Abrir no Drive ↗</a>' : '')
+        + '<button type="button" id="gh-pdf-cancel" class="ficha">Cancelar</button>'
+        + '<button type="button" id="gh-pdf-ok" class="acao">Conectar e abrir PDF</button>'
+        + '</div></div>';
+      document.body.appendChild(dlg);
+      const inp = $('gh-pdf-tok-inp');
+      inp.focus();
+      $('gh-pdf-cancel').onclick = () => { dlg.remove(); resolve(null); };
+      $('gh-pdf-ok').onclick = () => {
+        const v = inp.value.trim();
+        if (!v) return;
+        salvarTokenGithubPrivado(v);
+        dlg.remove();
+        resolve(v);
+      };
+      inp.onkeydown = (ev) => { if (ev.key === 'Enter') $('gh-pdf-ok').click(); };
+    });
+  }
+
+  async function baixarPdfPrivadoGithub(origem, titulo) {
+    let tok = tokenGithubPrivado();
+    const apiUrl = 'https://api.github.com/repos/' + origem.repo + '/contents/' + origem.path.split('/').map(encodeURIComponent).join('/') + '?ref=' + encodeURIComponent(origem.ref || 'pdfs');
+    for (let tent = 0; tent < 3; tent++) {
+      if (!tok) {
+        tok = await pedirTokenGithubPdf(origem, '');
+        if (!tok) throw new Error('download cancelado (sem token configurado)');
+      }
+      progressoImport('Baixando PDF «' + titulo.slice(0, 42) + '»…', 1, 2);
+      const resp = await fetch(apiUrl, {
+        headers: {
+          Authorization: 'Bearer ' + tok,
+          Accept: 'application/vnd.github.raw',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        cache: 'no-store',
+      });
+      if (resp.ok) {
+        const buf = await resp.arrayBuffer();
+        if (!ehPdf(buf)) throw new Error('o arquivo baixado não é um PDF válido');
+        progressoImport('PDF pronto!', 2, 2);
+        return buf;
+      }
+      if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
+        tok = await pedirTokenGithubPdf(origem, 'O GitHub respondeu ' + resp.status + '. Confira se o token tem acesso a ' + origem.repo + '.');
+        if (!tok) throw new Error('acesso recusado pelo GitHub (' + resp.status + ')');
+        continue;
+      }
+      throw new Error('o GitHub respondeu ' + resp.status);
+    }
+    throw new Error('não consegui autenticar o download do PDF');
+  }
+
   async function abrirEdicao(id, marcar) {
     const l = catalogo(id);
     if (!l) return;
     let bytes;
-    try { bytes = await bytesDaEdicao(id); } catch (e) { aviso('Não consegui abrir a edição: ' + e.message); return; }
-    try { edicao.doc = await abrirDocPdf(bytes); } catch (e) { aviso('Não consegui abrir o PDF: ' + (e.message || e)); return; }
+    try { bytes = await bytesDaEdicao(id); } catch (e) { fimImport('Não consegui abrir a edição: ' + e.message, true); aviso('Não consegui abrir a edição: ' + e.message); return; }
+    try { edicao.doc = await abrirDocPdf(bytes); } catch (e) { fimImport('Não consegui ler o PDF.', true); aviso('Não consegui abrir o PDF: ' + (e.message || e)); return; }
+    if (importando || !$('importacao').classList.contains('oculto')) fimImport('PDF aberto (' + edicao.doc.numPages + ' páginas).', false);
     edicao.id = id;
     edicao.escolhidas = new Set(marcar || []);
     edicao.listadas = null; edicao.material = null;
@@ -5576,11 +5659,84 @@ setTimeout(function () {
     }
   }
 
+  async function abrirPdfRemotoPorParams(params) {
+    const id = params.get('abrir-pdf') || params.get('id');
+    const repo = params.get('repo') || 'fabiomg-pixel/faixa-oculta-estado';
+    const ref = params.get('ref') || 'pdfs';
+    const path = params.get('path') || '';
+    const titulo = params.get('titulo') || id || 'Edição em PDF';
+    const capa = params.get('capa') || null;
+    const driveUrl = params.get('drive') || '';
+    const pagReq = Math.max(1, parseInt(params.get('pag') || '1', 10) || 1);
+    const grande = params.get('grande') !== '0';
+    if (!id || !path) return;
+
+    const origem = { repo, ref, path, driveUrl };
+    let l = catalogo(id);
+    let bytes = await guardaLocal.pegar(id);
+    if (!bytes) {
+      try {
+        importando = true;
+        bytes = await baixarPdfPrivadoGithub(origem, titulo);
+      } catch (e) {
+        fimImport('Não consegui baixar o PDF: ' + (e && e.message ? e.message : e), true);
+        return;
+      } finally {
+        importando = false;
+      }
+      if (!bytes) return;
+      let docTmp = null;
+      let capaLocal = capa;
+      let nPags = 0;
+      try {
+        docTmp = await abrirDocPdf(bytes);
+        nPags = docTmp.numPages;
+        if (!capaLocal) {
+          const cv = await desenharPaginaPdf(docTmp, 1, 200, document.createElement('canvas'));
+          capaLocal = cv.toDataURL('image/jpeg', 0.72);
+        }
+      } catch (e) {}
+      if (docTmp) try { docTmp.destroy(); } catch (e) {}
+      await guardaLocal.guardar(id, bytes);
+      adicionarAoCatalogo({
+        id, tipo: 'edicao', titulo, curto: titulo.slice(0, 48), autor: 'Faixa Oculta · PDF',
+        ano: 2026, capa: capaLocal, idioma: 'pt', genero: 'edicao', paginas: nPags || null,
+        inicioCorpo: 0, fimCorpo: 0, capitulos: [], usuario: true, local: true,
+        origem_privada: origem, adicionado: agora(),
+      });
+      await salvarBiblioteca();
+    } else if (!l) {
+      adicionarAoCatalogo({
+        id, tipo: 'edicao', titulo, curto: titulo.slice(0, 48), autor: 'Faixa Oculta · PDF',
+        ano: 2026, capa, idioma: 'pt', genero: 'edicao', paginas: null,
+        inicioCorpo: 0, fimCorpo: 0, capitulos: [], usuario: true, local: true,
+        origem_privada: origem, adicionado: agora(),
+      });
+    } else if (!l.origem_privada) {
+      l.origem_privada = origem;
+    }
+
+    await abrirEdicao(id, [pagReq]);
+    const pagFinal = edicao.doc ? Math.min(Math.max(1, pagReq), edicao.doc.numPages) : pagReq;
+    if (edicao.doc) {
+      edicao.escolhidas = new Set([pagFinal]);
+      desenharSelecao();
+      const cel = document.querySelector('#grade-paginas .pag[data-n="' + pagFinal + '"]');
+      if (cel) cel.scrollIntoView({ block: 'center' });
+      if (grande) await abrirPaginaGrande(pagFinal);
+    }
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+  }
+
   async function abrirPorHash() {
     await consumirInboxLocal();
     const raw = (location.hash || '').replace(/^#/, '');
     if (!raw) return;
     const params = new URLSearchParams(raw);
+    if (params.get('abrir-pdf')) {
+      await abrirPdfRemotoPorParams(params);
+      return;
+    }
     const id = params.get('abrir');
     if (!id) return;
     let livro = livrosCarregados[id] || await guardaLocal.pegar(id);
